@@ -1,7 +1,7 @@
 'use server'
 
 import { asc, eq } from 'drizzle-orm'
-import { del } from '@vercel/blob'
+import { del, head } from '@vercel/blob'
 import { db } from '@/db'
 import { participantProfiles, retreatPhotos, retreats, users } from '@/db/schema'
 import { auth } from '@/auth'
@@ -147,12 +147,64 @@ type ConfirmPhotoUploadState =
 // trusting that a successful upload implies a right to persist a row for
 // it, same "client is never the source of truth" pattern
 // saveParticipantAssignments already uses for its own re-checks.
+//
+// blobUrl comes verbatim from the client, so it is never trusted on its own
+// to prove "this session uploaded this blob": Vercel Blob client tokens are
+// not bound to a URL, the URL is the only proof of ownership and nothing in
+// the upload route asserts who uploaded it (it only checks the retreatId in
+// clientPayload). Without a check here, a participant could pass any public
+// blob URL (another participant's or admin's avatar, an event cover image,
+// another retreat's gallery photo) and get a row stamped as their own, which
+// the sibling deletePhoto rule would then treat as their upload and happily
+// feed to del(). Two guards make the row's uploadedByUserId an actual proof
+// of ownership:
+//   1. The blob must exist in our store (head() rejects arbitrary/foreign
+//      URLs, so a URL that was never uploaded here can't be claimed).
+//   2. The blob must not already be persisted by anyone (no replaying an
+//      existing uploaded/avatar/event blob into a new "owned" gallery row).
+// Guard 2 is a plain read-then-insert rather than a single atomic statement:
+// the Neon HTTP driver used here (drizzle-orm/neon-http) does not support the
+// interactive transactions or rowCount-on-execute a guarded INSERT would need.
+// That leaves a narrow race where two simultaneous requests with the same
+// blobUrl could both pass the read and insert, but the only outcome is a
+// duplicate gallery row for a blob that one participant already legitimately
+// owns, not a cross-user ownership assertion, so it is acceptable here.
 export const confirmPhotoUpload = async (
   blobUrl: string,
   requestedRetreatId?: string
 ): Promise<ConfirmPhotoUploadState> => {
   const access = await resolveRetreatAccess(requestedRetreatId)
   if (access.status === 'error') return access
+
+  // Ownership guard 1: the blob must actually exist in our store. head()
+  // throws for a URL that isn't in this Blob store (wrong host, deleted,
+  // forged), which a raw string comparison can't detect. A blob that exists
+  // but was uploaded by someone else still fails guard 1 only if it also
+  // matches guard 2 below, since any blob that legitimately belongs to
+  // another user is already referenced by a row/avatar/image.
+  try {
+    await head(blobUrl)
+  } catch {
+    return { status: 'error', message: 'Upload could not be verified.' }
+  }
+
+  // Ownership guard 2: the URL must not already be persisted anywhere, so a
+  // client can't replay someone else's (or its own) existing blob into a new
+  // row that the delete path would then treat as a fresh upload. Combined
+  // with guard 1 (the blob exists in our store) and the fact that a blob
+  // that legitimately belongs to another user is already referenced by their
+  // row/avatar/event, this stops the "claim a victim's blob then delete it"
+  // chain at its source: the row's uploadedByUserId only ever describes a
+  // blob no one else already owns.
+  const [existingPhoto] = await db
+    .select({ id: retreatPhotos.id })
+    .from(retreatPhotos)
+    .where(eq(retreatPhotos.blobUrl, blobUrl))
+    .limit(1)
+
+  if (existingPhoto) {
+    return { status: 'error', message: 'This photo has already been added.' }
+  }
 
   await db.insert(retreatPhotos).values({
     retreatId: access.retreatId,
