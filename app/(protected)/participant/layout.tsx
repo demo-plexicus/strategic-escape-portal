@@ -21,6 +21,17 @@ const ParticipantLayout = async ({
     redirect('/admin')
   }
 
+  // Same access-expiry rule as proxy.ts: re-checked independently here so a
+  // bypassed proxy can't keep an expired session inside the participant
+  // subtree. accessExpiresAt is surfaced on the session by auth.ts's session
+  // callback and refreshed every request by the database session strategy.
+  if (
+    session.user.accessExpiresAt &&
+    new Date(session.user.accessExpiresAt) < new Date()
+  ) {
+    redirect('/auth/error?error=AccessExpired')
+  }
+
   return (
     <>
       {/* pb-16 clears the fixed bottom nav's height plus its own safe-area

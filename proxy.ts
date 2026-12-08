@@ -33,6 +33,25 @@ export const proxy = auth((request) => {
     return NextResponse.redirect(new URL(LOGIN_URL, request.url))
   }
 
+  // Access-expiry gate: the "portal access ends a couple of weeks after the
+  // retreat" rule is stored per participant in
+  // participant_profiles.access_expires_at (see computeAccessExpiresAt in
+  // admin/invite/actions.ts) and was previously only consulted at sign-in.
+  // Auth.js cookie sessions stay valid for weeks, so a participant could
+  // sign in shortly before the cutoff and keep full access afterwards. Re-
+  // checking the stored expiry on every request closes that gap: once the
+  // cutoff passes, an existing session can no longer reach any protected
+  // route. Admins have no cutoff (accessExpiresAt is null) and are exempt.
+  if (
+    session.user.role === 'participant' &&
+    session.user.accessExpiresAt &&
+    new Date(session.user.accessExpiresAt) < new Date()
+  ) {
+    return NextResponse.redirect(
+      new URL('/auth/error?error=AccessExpired', request.url)
+    )
+  }
+
   if (pathname.startsWith(ADMIN_PREFIX) && session.user.role !== 'admin') {
     return NextResponse.redirect(new URL('/participant', request.url))
   }
