@@ -47,6 +47,23 @@ export const acceptWaiver = async (): Promise<AcceptWaiverState> => {
     return { status: 'error', message: 'Not authorized.' }
   }
 
+  // Enforce the participant_profiles.accessExpiresAt business rule (portal
+  // access ends a couple of weeks after the retreat). Server Actions can be
+  // invoked without the participant layout rendering, so an expired former
+  // participant must not keep writing to their profile.
+  const [profile] = await db
+    .select({ accessExpiresAt: participantProfiles.accessExpiresAt })
+    .from(participantProfiles)
+    .where(eq(participantProfiles.userId, userId))
+    .limit(1)
+
+  if (
+    profile?.accessExpiresAt &&
+    new Date(profile.accessExpiresAt) < new Date()
+  ) {
+    return { status: 'error', message: 'Your portal access has expired.' }
+  }
+
   await db
     .update(participantProfiles)
     .set({

@@ -55,10 +55,24 @@ export const getParticipantItinerary =
     }
 
     const [profile] = await db
-      .select({ retreatId: participantProfiles.retreatId })
+      .select({
+        retreatId: participantProfiles.retreatId,
+        accessExpiresAt: participantProfiles.accessExpiresAt
+      })
       .from(participantProfiles)
       .where(eq(participantProfiles.userId, userId))
       .limit(1)
+
+    // Enforce the participant_profiles.accessExpiresAt business rule (portal
+    // access ends a couple of weeks after the retreat). Server Actions can be
+    // invoked without the participant layout rendering, so the layout's own
+    // expiry guard is not sufficient on its own here.
+    if (
+      profile?.accessExpiresAt &&
+      new Date(profile.accessExpiresAt) < new Date()
+    ) {
+      return { status: 'error', message: 'Your portal access has expired.' }
+    }
 
     if (!profile?.retreatId) {
       return { status: 'no-retreat' }
@@ -129,10 +143,25 @@ export const getIntakeAnswers = async (): Promise<IntakeAnswers> => {
   }
 
   const [profile] = await db
-    .select({ intakeAnswers: participantProfiles.intakeAnswers })
+    .select({
+      intakeAnswers: participantProfiles.intakeAnswers,
+      accessExpiresAt: participantProfiles.accessExpiresAt
+    })
     .from(participantProfiles)
     .where(eq(participantProfiles.userId, userId))
     .limit(1)
+
+  // Enforce the participant_profiles.accessExpiresAt business rule (portal
+  // access ends a couple of weeks after the retreat). Server Actions can be
+  // invoked without the participant layout rendering, so an expired former
+  // participant must not keep reading their stored intake answers. Return the
+  // same blank shape as the unauthorized branch above.
+  if (
+    profile?.accessExpiresAt &&
+    new Date(profile.accessExpiresAt) < new Date()
+  ) {
+    return BLANK_INTAKE_ANSWERS
+  }
 
   return { ...BLANK_INTAKE_ANSWERS, ...profile?.intakeAnswers }
 }
@@ -152,6 +181,23 @@ export const saveIntakeAnswers = async (
   const userId = session?.user?.id
   if (!userId || session.user.role !== 'participant') {
     return { status: 'error', message: 'Not authorized.' }
+  }
+
+  // Enforce the participant_profiles.accessExpiresAt business rule (portal
+  // access ends a couple of weeks after the retreat). Server Actions can be
+  // invoked without the participant layout rendering, so an expired former
+  // participant must not keep writing to their profile.
+  const [profile] = await db
+    .select({ accessExpiresAt: participantProfiles.accessExpiresAt })
+    .from(participantProfiles)
+    .where(eq(participantProfiles.userId, userId))
+    .limit(1)
+
+  if (
+    profile?.accessExpiresAt &&
+    new Date(profile.accessExpiresAt) < new Date()
+  ) {
+    return { status: 'error', message: 'Your portal access has expired.' }
   }
 
   await db

@@ -30,13 +30,33 @@ export const resolveRetreatAccess = async (
 
   if (session.user.role === 'participant') {
     const [profile] = await db
-      .select({ retreatId: participantProfiles.retreatId })
+      .select({
+        retreatId: participantProfiles.retreatId,
+        accessExpiresAt: participantProfiles.accessExpiresAt
+      })
       .from(participantProfiles)
       .where(eq(participantProfiles.userId, session.user.id))
       .limit(1)
 
     if (!profile?.retreatId) {
       return { status: 'error', message: 'No retreat assigned.' }
+    }
+
+    // Enforce the participant_profiles.accessExpiresAt business rule (portal
+    // access ends a couple of weeks after the retreat) here, at the shared
+    // gate every participant-callable Server Action goes through. Layout and
+    // proxy.ts guards are not enough on their own: Server Action requests are
+    // POSTs to the action's own route and can reach this resolver without the
+    // participant layout rendering, so a former participant whose profile has
+    // expired could otherwise keep reading itinerary/gallery/community content
+    // and posting to them indefinitely. Reading the expiry off the freshly
+    // queried profile (rather than the cached session claim) keeps this the
+    // source of truth.
+    if (
+      profile.accessExpiresAt &&
+      new Date(profile.accessExpiresAt) < new Date()
+    ) {
+      return { status: 'error', message: 'Your portal access has expired.' }
     }
 
     return {
@@ -251,6 +271,26 @@ export const deletePhoto = async (photoId: string): Promise<DeletePhotoState> =>
 
   if (session.user.role !== 'admin' && session.user.role !== 'participant') {
     return { status: 'error', message: 'Not authorized.' }
+  }
+
+  // Enforce the participant_profiles.accessExpiresAt business rule (portal
+  // access ends a couple of weeks after the retreat). Unlike the read/write
+  // actions above this does not go through resolveRetreatAccess, and Server
+  // Actions can be invoked without the participant layout rendering, so check
+  // the stored expiry here too rather than trusting the session alone.
+  if (session.user.role === 'participant') {
+    const [profile] = await db
+      .select({ accessExpiresAt: participantProfiles.accessExpiresAt })
+      .from(participantProfiles)
+      .where(eq(participantProfiles.userId, session.user.id))
+      .limit(1)
+
+    if (
+      profile?.accessExpiresAt &&
+      new Date(profile.accessExpiresAt) < new Date()
+    ) {
+      return { status: 'error', message: 'Your portal access has expired.' }
+    }
   }
 
   await db.delete(retreatPhotos).where(eq(retreatPhotos.id, photoId))
