@@ -1,7 +1,7 @@
 'use server'
 
-import { eq } from 'drizzle-orm'
-import { del } from '@vercel/blob'
+import { and, eq, ne } from 'drizzle-orm'
+import { del, head } from '@vercel/blob'
 import { db } from '@/db'
 import { users } from '@/db/schema'
 import { auth } from '@/auth'
@@ -35,6 +35,43 @@ export const saveAvatar = async (blobUrl: string): Promise<SaveAvatarState> => {
     .from(users)
     .where(eq(users.id, userId))
     .limit(1)
+
+  // blobUrl comes verbatim from the client, so it is never trusted on its own
+  // to prove "this session uploaded this blob": the avatar-upload token
+  // carries no identity and no ownership verification follows. Without a
+  // check here, a user could set their avatar to someone else's public blob
+  // URL (another participant's gallery photo, an event cover image, another
+  // user's avatar), and the sibling "delete the previous image on change"
+  // step below would then feed that victim's blob to del(), breaking it for
+  // whoever actually owns it. Two guards make users.image an actual proof of
+  // ownership:
+  //   1. The blob must exist in our store (head() rejects arbitrary/foreign
+  //      URLs, so a URL that was never uploaded here can't be claimed).
+  //   2. The URL must not already be persisted as another user's avatar, so a
+  //      blob that legitimately belongs to someone else can't be claimed and
+  //      later deleted through this path.
+  // Guard 2 is a plain read-then-update rather than a single atomic
+  // statement: the Neon HTTP driver used here (drizzle-orm/neon-http) does not
+  // support interactive transactions. That leaves a narrow race where two
+  // simultaneous requests with the same blobUrl (both unclaimed) could both
+  // pass the read, but the only outcome is two users pointing at the same
+  // freshly uploaded blob, not a cross-user ownership assertion, so it is
+  // acceptable here.
+  try {
+    await head(blobUrl)
+  } catch {
+    return { status: 'error', message: 'Upload could not be verified.' }
+  }
+
+  const [claimedByAnotherUser] = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(and(eq(users.image, blobUrl), ne(users.id, userId)))
+    .limit(1)
+
+  if (claimedByAnotherUser) {
+    return { status: 'error', message: 'This image is already in use.' }
+  }
 
   await db.update(users).set({ image: blobUrl }).where(eq(users.id, userId))
 

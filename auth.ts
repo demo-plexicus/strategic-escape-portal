@@ -127,7 +127,8 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       const [dbUser] = await db
         .select({
           role: users.role,
-          waiverAcceptedAt: participantProfiles.waiverAcceptedAt
+          waiverAcceptedAt: participantProfiles.waiverAcceptedAt,
+          accessExpiresAt: participantProfiles.accessExpiresAt
         })
         .from(users)
         .leftJoin(participantProfiles, eq(participantProfiles.userId, users.id))
@@ -137,6 +138,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       if (dbUser) {
         session.user.role = dbUser.role
         session.user.waiverAccepted = Boolean(dbUser.waiverAcceptedAt)
+        session.user.accessExpiresAt = dbUser.accessExpiresAt ?? null
       }
 
       return session
